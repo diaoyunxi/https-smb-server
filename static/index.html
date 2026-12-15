@@ -760,7 +760,7 @@
             renderBreadcrumb();
             renderFiles();
         } catch (e) {
-            container.innerHTML = `<div class="empty-state"><p>加载失败: ${e.message}</p></div>`;
+            container.innerHTML = `<div class="empty-state"><p>加载失败: ${escapeHtml(e.message)}</p></div>`;
         } finally {
             loading.style.display = 'none';
         }
@@ -780,7 +780,7 @@
             pathAccum += (pathAccum ? '/' : '') + part;
             const isCurrent = i === parts.length - 1;
             html += `<span class="breadcrumb-sep">/</span>`;
-            html += `<div class="breadcrumb-item ${isCurrent ? 'current' : ''}" onclick="navigateTo('${escapeHtml(pathAccum)}')">${escapeHtml(part)}</div>`;
+            html += `<div class="breadcrumb-item ${isCurrent ? 'current' : ''}" onclick="navigateTo('${escapeJs(pathAccum)}')">${escapeHtml(part)}</div>`;
         });
         bc.innerHTML = html;
     }
@@ -1406,12 +1406,23 @@
 
     function escapeHtml(str) {
         const div = document.createElement('div');
-        div.textContent = str;
-        return div.innerHTML;
+        div.textContent = String(str);
+        // textContent -> innerHTML 不会转义引号，而结果还会用于 title="..." / data-path="..."
+        return div.innerHTML.replace(/"/g, '&quot;').replace(/'/g, '&#39;');
     }
 
+    // 用于 on*="fn('...')" 这类内联属性：既要保证 JS 字符串不闭合，
+    // 也要保证 HTML 属性不被 " / < / > 提前结束（文件名由磁盘内容决定，不完全受控）。
     function escapeJs(str) {
-        return str.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+        return String(str)
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;')
+            .replace(/\\/g, '\\\\')
+            .replace(/'/g, "\\'")
+            .replace(/\r/g, '\\r')
+            .replace(/\n/g, '\\n');
     }
 
     function getFileTypeClass(ext) {
