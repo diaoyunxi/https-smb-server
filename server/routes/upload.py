@@ -8,7 +8,7 @@ from typing import Annotated
 from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 from pydantic import BaseModel, Field
 
-from core.config import CHUNK_SIZE
+from core.config import CHUNK_SIZE, MAX_UPLOAD_SIZE
 from core.filesystem import (
     cancel_chunk_upload,
     complete_chunk_upload,
@@ -17,9 +17,6 @@ from core.filesystem import (
     simple_upload,
     upload_chunk,
 )
-
-# 最大上传文件大小 (500MB)
-MAX_UPLOAD_SIZE = 500 * 1024 * 1024
 
 router = APIRouter(prefix="/api/upload", tags=["文件上传"])
 
@@ -67,10 +64,13 @@ async def api_simple_upload(
     try:
         # 校验文件大小
         content = await file.read()
-        if len(content) > MAX_UPLOAD_SIZE:
-            raise HTTPException(status_code=413, detail=f"文件大小超过限制 ({MAX_UPLOAD_SIZE // (1024 * 1024)}MB)")
+        if MAX_UPLOAD_SIZE is not None and len(content) > MAX_UPLOAD_SIZE:
+            raise HTTPException(status_code=413, detail=f"文件大小超过限制 ({MAX_UPLOAD_SIZE} 字节)")
         info = simple_upload(path, file.filename or "unnamed", content, overwrite)
         return {"success": True, "data": info}
+    except HTTPException:
+        # 上面主动抛出的 413 不能被兜底分支转成 500
+        raise
     except FileExistsError as e:
         raise HTTPException(status_code=409, detail="文件冲突，请检查后重试") from e
     except FileNotFoundError as e:

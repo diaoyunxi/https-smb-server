@@ -21,6 +21,11 @@ logger = logging.getLogger(__name__)
 _UPLOAD_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
 
 
+def _root() -> Path:
+    """存储根目录的绝对路径（BASE_DIR 默认可能是相对路径 ./data）。"""
+    return BASE_DIR.resolve()
+
+
 def _safe_path(requested_path: str) -> Path:
     """
     校验并安全化路径，防止目录遍历攻击
@@ -29,15 +34,16 @@ def _safe_path(requested_path: str) -> Path:
     :return: 安全的绝对路径
     :raises ValueError: 路径不合法时抛出
     """
+    base = _root()
     if not requested_path:
-        return BASE_DIR
-    # 规范化路径
+        return base
+    # 规范化路径，丢弃空段与 '.'/'..' 段，避免目录遍历
     clean = Path(requested_path).as_posix()
-    # 拒绝包含 .. 的路径
-    parts = [p for p in clean.split("/") if p and p != ".."]
-    safe = BASE_DIR.joinpath(*parts).resolve()
-    # 确保不会逃逸出根目录
-    if not str(safe).startswith(str(BASE_DIR.resolve())):
+    parts = [p for p in clean.split("/") if p and p not in (".", "..")]
+    safe = base.joinpath(*parts).resolve()
+    # 必须用路径语义判断包含关系：字符串 startswith 会把同前缀兄弟目录
+    # （或指向它们的符号链接）误判为仍在根目录内 (CWE-22)
+    if not safe.is_relative_to(base):
         raise ValueError("路径不合法: 不允许访问根目录之外的内容")
     return safe
 
@@ -57,7 +63,9 @@ def _validate_filename(name: str) -> str:
     if len(name) > MAX_FILENAME_LENGTH:
         raise ValueError(f"文件名过长，最大允许 {MAX_FILENAME_LENGTH} 个字符")
     # 禁止非法字符（Windows和Linux兼容）
-    illegal = '<>:"|?*\x00'
+    # 路径分隔符必须一并拒绝：name 会直接参与 `parent / name`，放行 '/' 或 '\'
+    # 会让 `../xxx` 之类的名字逃出 BASE_DIR，造成任意路径写入 (CWE-22)。
+    illegal = '<>:"|?*\\\x00/'
     for ch in illegal:
         if ch in name:
             raise ValueError(f"文件名包含非法字符: '{ch}'")
@@ -74,9 +82,13 @@ def _file_stat(path: Path) -> dict[str, Any]:
     :return: 包含元信息的字典
     """
     stat = path.stat()
+    base = _root()
+    # _safe_path 派生的是绝对路径，BASE_DIR 默认却是相对路径 ./data，两边必须统一；
+    # 也不能对 path 再 resolve()，否则指向根外的符号链接会让列目录整体失败
+    display = path if path.is_absolute() else base / path
     return {
         "name": path.name,
-        "path": str(path.relative_to(BASE_DIR).as_posix()) if path != BASE_DIR else "/",
+        "path": display.relative_to(base).as_posix() if display != base else "/",
         "is_dir": path.is_dir(),
         "size": stat.st_size if path.is_file() else 0,
         "modified": stat.st_mtime,
@@ -171,6 +183,8 @@ def delete_path(file_path: str, recursive: bool = False) -> dict[str, Any]:
     :return: 删除结果信息
     """
     target = _safe_path(file_path)
+    if target == _root():
+        raise ValueError("不能删除存储根目录")
     if not target.exists():
         raise FileNotFoundError(f"文件不存在: {file_path}")
 
@@ -198,6 +212,8 @@ def rename_path(file_path: str, new_name: str) -> dict[str, Any]:
     """
     new_name = _validate_filename(new_name)
     target = _safe_path(file_path)
+    if target == _root():
+        raise ValueError("不能重命名存储根目录")
     if not target.exists():
         raise FileNotFoundError(f"文件不存在: {file_path}")
 
@@ -220,6 +236,8 @@ def move_path(src_path: str, dest_dir: str) -> dict[str, Any]:
     src = _safe_path(src_path)
     dest = _safe_path(dest_dir)
 
+    if src == _root():
+        raise ValueError("不能移动存储根目录")
     if not src.exists():
         raise FileNotFoundError(f"源文件不存在: {src_path}")
     if not dest.exists() or not dest.is_dir():
@@ -244,6 +262,8 @@ def copy_path(src_path: str, dest_dir: str) -> dict[str, Any]:
     src = _safe_path(src_path)
     dest = _safe_path(dest_dir)
 
+    if src == _root():
+        raise ValueError("不能复制存储根目录")
     if not src.exists():
         raise FileNotFoundError(f"源文件不存在: {src_path}")
     if not dest.exists() or not dest.is_dir():
@@ -478,10 +498,13 @@ def complete_chunk_upload(upload_id: str) -> dict[str, Any]:
     parent = _safe_path(meta["file_path"])
     target_file = parent / meta["file_name"]
 
-    # 合并分块
+    # 合并分块：数量相等还不够，索引必须连续（否则凑数的分块会按文件名顺序拼成错误文件）
     chunk_files = sorted(chunk_dir.glob("chunk_*"))
     if len(chunk_files) != meta["total_chunks"]:
         raise OSError(f"分块不完整: 已上传 {len(chunk_files)}/{meta['total_chunks']} 块")
+    for index, chunk_file in enumerate(chunk_files):
+        if chunk_file.name != f"chunk_{index:06d}":
+            raise OSError(f"分块索引不连续: 期望 chunk_{index:06d}, 实际 {chunk_file.name}")
 
     with open(target_file, "wb") as f:
         for chunk_file in chunk_files:
