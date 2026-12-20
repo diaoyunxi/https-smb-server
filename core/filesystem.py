@@ -222,9 +222,9 @@ def delete_path(file_path: str, recursive: bool = False) -> dict[str, Any]:
 
     info = _file_stat(target)
     if target.is_dir() and not recursive:
-        # 检查目录是否为空
-        contents = [e for e in target.iterdir() if not e.name.startswith(".")]
-        if contents:
+        # 检查目录是否为空：隐藏文件同样占用目录，不能因为名字以 '.' 开头就忽略，
+        # 否则下面的 rmtree 会在未显式 recursive 的情况下连带删掉隐藏内容。
+        if any(target.iterdir()):
             raise OSError(f"目录非空，请使用递归删除: {file_path}")
 
     if target.is_dir():
