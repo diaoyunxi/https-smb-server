@@ -8,10 +8,11 @@ import os
 import zipfile
 from pathlib import Path
 
-from core.config import DOWNLOAD_CHUNK_SIZE
-from core.filesystem import _safe_path
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import FileResponse, StreamingResponse
+
+from core.config import DOWNLOAD_CHUNK_SIZE
+from core.filesystem import _safe_path
 
 router = APIRouter(prefix="/api/download", tags=["文件下载"])
 
