@@ -636,7 +636,19 @@ def cleanup_stale_uploads() -> dict[str, Any]:
             continue
 
         meta_path = session_dir / ".meta.json"
+        completed_path = session_dir / ".completed.json"
         if not meta_path.exists():
+            # 已完成会话保留 .completed.json 供 /complete 重试幂等返回；
+            # 按完成时间再保留一个过期窗口，不能当作孤儿目录立即删掉。
+            if completed_path.exists():
+                try:
+                    if now - completed_path.stat().st_mtime > CHUNK_UPLOAD_EXPIRE_SECONDS:
+                        shutil.rmtree(session_dir, ignore_errors=True)
+                        cleaned += 1
+                except OSError:
+                    shutil.rmtree(session_dir, ignore_errors=True)
+                    cleaned += 1
+                continue
             # 无元数据的孤立目录，直接清理
             try:
                 shutil.rmtree(session_dir, ignore_errors=True)
@@ -775,7 +787,19 @@ def cleanup_expired_uploads() -> int:
             continue
 
         meta_path = session_dir / ".meta.json"
+        completed_path = session_dir / ".completed.json"
         if not meta_path.exists():
+            # .completed.json 是 /complete 重试幂等返回所依赖的完成记录，
+            # 按完成时间保留一个过期窗口，不能作为孤儿目录立即删除。
+            if completed_path.exists():
+                try:
+                    if now - completed_path.stat().st_mtime > CHUNK_UPLOAD_EXPIRY_SECONDS:
+                        shutil.rmtree(session_dir, ignore_errors=True)
+                        cleaned += 1
+                except OSError:
+                    shutil.rmtree(session_dir, ignore_errors=True)
+                    cleaned += 1
+                continue
             # 无 meta 文件的孤儿目录，直接清理
             shutil.rmtree(session_dir, ignore_errors=True)
             cleaned += 1
