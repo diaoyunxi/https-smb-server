@@ -120,6 +120,16 @@ def test_readonly_upload_endpoints_do_not_create_session_dirs(storage):
     assert not (chunks / uid).exists()
 
 
+def test_non_recursive_delete_keeps_dir_with_only_hidden_files(storage):
+    root, _ = storage
+    hidden = root / "private"
+    hidden.mkdir()
+    (hidden / ".secret").write_text("keep", encoding="utf-8")
+    with pytest.raises(OSError, match="目录非空"):
+        fs.delete_path("private", recursive=False)
+    assert (hidden / ".secret").read_text(encoding="utf-8") == "keep"
+
+
 def test_read_limited_stops_streaming_at_limit(monkeypatch):
     from fastapi import HTTPException
 
