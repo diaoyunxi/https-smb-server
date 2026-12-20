@@ -374,16 +374,18 @@ def get_storage_info() -> dict[str, Any]:
 # =====================================================================
 
 
-def _get_chunk_dir(upload_id: str) -> Path:
+def _get_chunk_dir(upload_id: str, *, create: bool = True) -> Path:
     """获取分块上传的临时目录
 
     upload_id 来自外部请求，必须限定为安全 token，否则形如 "../../.." 的 ID
     会让目录逃逸出 TEMP_CHUNK_DIR，cancel/complete 会对任意目录执行 rmtree 或写入 (CWE-22)。
+    create=False 用于只读/幂等查询：只校验 ID 并返回路径，不创建目录。
     """
     if not upload_id or not _UPLOAD_ID_RE.fullmatch(upload_id):
         raise ValueError(f"非法的上传会话 ID: {upload_id!r}")
     chunk_dir = TEMP_CHUNK_DIR / upload_id
-    chunk_dir.mkdir(parents=True, exist_ok=True)
+    if create:
+        chunk_dir.mkdir(parents=True, exist_ok=True)
     return chunk_dir
 
 
@@ -515,7 +517,7 @@ def complete_chunk_upload(upload_id: str) -> dict[str, Any]:
     import json
     import uuid
 
-    chunk_dir = _get_chunk_dir(upload_id)
+    chunk_dir = _get_chunk_dir(upload_id, create=False)
     meta_path = chunk_dir / ".meta.json"
     completed_path = chunk_dir / ".completed.json"
 
@@ -602,7 +604,7 @@ def cancel_chunk_upload(upload_id: str) -> dict[str, Any]:
     :param upload_id: 上传会话ID
     :return: 取消结果
     """
-    chunk_dir = _get_chunk_dir(upload_id)
+    chunk_dir = _get_chunk_dir(upload_id, create=False)
     if chunk_dir.exists():
         shutil.rmtree(chunk_dir, ignore_errors=True)
     return {"upload_id": upload_id, "status": "cancelled"}
@@ -699,7 +701,7 @@ def get_upload_status(upload_id: str) -> dict[str, Any]:
     """
     import json
 
-    chunk_dir = _get_chunk_dir(upload_id)
+    chunk_dir = _get_chunk_dir(upload_id, create=False)
     meta_path = chunk_dir / ".meta.json"
 
     if not meta_path.exists():

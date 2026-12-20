@@ -105,6 +105,20 @@ def test_successful_merge_and_idempotent_retry(storage):
     assert second == first
 
 
+def test_readonly_upload_endpoints_do_not_create_session_dirs(storage):
+    _, chunks = storage
+    uid = "a" * 32
+    with pytest.raises(FileNotFoundError):
+        fs.get_upload_status(uid)
+    assert not (chunks / uid).exists()
+
+    assert fs.cancel_chunk_upload(uid)["status"] == "cancelled"
+    assert not (chunks / uid).exists()
+
+    with pytest.raises(FileNotFoundError):
+        fs.complete_chunk_upload(uid)
+
+
 def test_cleanup_expired_uploads_keeps_completed_record_for_retry(storage, monkeypatch):
     _, chunks = storage
     digest = hashlib.md5(b"abcdef").hexdigest()  # noqa: S324 - 与服务端 MD5 秒传校验一致
