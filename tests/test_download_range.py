@@ -1,4 +1,5 @@
 """下载 Range 解析的回归用例。"""
+
 from __future__ import annotations
 
 import sys
@@ -26,11 +27,21 @@ def test_suffix_range():
     assert _parse_range("bytes=-500", 100) == (0, 99)
 
 
-@pytest.mark.parametrize("header", [
-    "bytes=100-", "bytes=50-40", "bytes=200-300", "bytes=-0",
-    "bytes=-", "bytes=abc-10", "bytes=0-abc", "items=0-10",
-    "bytes=0-10,20-30", "bytes=0-1-2",
-])
+@pytest.mark.parametrize(
+    "header",
+    [
+        "bytes=100-",
+        "bytes=50-40",
+        "bytes=200-300",
+        "bytes=-0",
+        "bytes=-",
+        "bytes=abc-10",
+        "bytes=0-abc",
+        "items=0-10",
+        "bytes=0-10,20-30",
+        "bytes=0-1-2",
+    ],
+)
 def test_invalid_ranges_are_rejected(header):
     with pytest.raises(ValueError):
         _parse_range(header, 100)
