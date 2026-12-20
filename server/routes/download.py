@@ -5,6 +5,7 @@
 
 import io
 import os
+import re
 import zipfile
 from pathlib import Path
 
@@ -36,6 +37,44 @@ def _get_download_headers(file_path: Path, file_name: str) -> dict:
     }
 
 
+def _parse_byte_range(range_header: str, file_size: int) -> tuple[int, int] | None:
+    """解析单一 ``bytes`` 范围，返回闭区间 (start, end)。
+
+    按 RFC 9110 处理 ``bytes=start-end``、``bytes=start-``、``bytes=-suffix``：
+    end 超出文件末尾时截断到 file_size-1，后缀范围取末尾 N 字节。
+    多范围或其它单位返回 None，表示忽略 Range、回退到完整下载。
+    范围不可满足时抛 416 并带上 Content-Range。
+    """
+    def unsatisfiable() -> HTTPException:
+        return HTTPException(
+            status_code=416,
+            detail="请求范围无效",
+            headers={"Content-Range": f"bytes */{file_size}"},
+        )
+
+    match = re.fullmatch(r"bytes=(\d*)-(\d*)", range_header.strip())
+    if not match or (not match.group(1) and not match.group(2)):
+        return None
+    if file_size == 0:
+        raise unsatisfiable()
+    first, last = match.group(1), match.group(2)
+    if first:
+        start = int(first)
+        if start >= file_size:
+            raise unsatisfiable()
+        # end 大于文件末尾时应截断，而不是判为无效范围
+        end = min(int(last), file_size - 1) if last else file_size - 1
+    else:
+        suffix = int(last)
+        if suffix <= 0:
+            raise unsatisfiable()
+        start = max(0, file_size - suffix)
+        end = file_size - 1
+    if start > end:
+        raise unsatisfiable()
+    return start, end
+
+
 @router.get("/file")
 async def api_download_file(
     path: str = Query(..., description="文件相对路径"),
@@ -57,20 +96,9 @@ async def api_download_file(
 
         # 处理 Range 请求
         range_header = request.headers.get("range") if request else None
-        if range_header:
-            # 解析 Range: bytes=start-end
-            range_spec = range_header.replace("bytes=", "")
-            parts = range_spec.split("-")
-            start = int(parts[0]) if parts[0] else 0
-            end = int(parts[1]) if parts[1] else file_size - 1
-
-            if start < 0 or end < 0 or start >= file_size or end >= file_size or start > end:
-                raise HTTPException(
-                    status_code=416,
-                    detail="请求范围无效",
-                    headers={"Content-Range": f"bytes */{file_size}"},
-                )
-
+        range_spec = _parse_byte_range(range_header, file_size) if range_header else None
+        if range_spec is not None:
+            start, end = range_spec
             content_length = end - start + 1
 
             def _range_stream():
