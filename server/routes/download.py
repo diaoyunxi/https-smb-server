@@ -97,7 +97,7 @@ async def api_download_file(
                     status_code=416,
                     detail="请求范围无效",
                     headers={"Content-Range": f"bytes */{file_size}"},
-                )
+                ) from None
 
             content_length = end - start + 1
 
