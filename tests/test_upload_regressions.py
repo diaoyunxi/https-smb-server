@@ -116,8 +116,9 @@ def test_non_recursive_delete_keeps_dir_with_only_hidden_files(storage):
 
 
 def test_read_limited_stops_streaming_at_limit(monkeypatch):
-    import server.routes.upload as upload
     from fastapi import HTTPException
+
+    import server.routes.upload as upload
 
     class FakeFile:
         def __init__(self, pieces):
@@ -143,8 +144,9 @@ def test_read_limited_stops_streaming_at_limit(monkeypatch):
 
 
 def test_api_simple_upload_keeps_413(monkeypatch):
-    import server.routes.upload as upload
     from fastapi import HTTPException
+
+    import server.routes.upload as upload
 
     class FakeFile:
         def __init__(self):
