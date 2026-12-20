@@ -105,6 +105,25 @@ def test_successful_merge_and_idempotent_retry(storage):
     assert second == first
 
 
+def test_cleanup_expired_uploads_keeps_completed_record_for_retry(storage, monkeypatch):
+    _, chunks = storage
+    digest = hashlib.md5(b"abcdef").hexdigest()  # noqa: S324 - 与服务端 MD5 秒传校验一致
+    uid = _init_session(storage, size=6, hash_value=digest)
+    fs.upload_chunk(uid, 0, b"abc")
+    fs.upload_chunk(uid, 1, b"def")
+    first = fs.complete_chunk_upload(uid)
+    assert (chunks / uid / ".completed.json").exists()
+
+    fs.cleanup_expired_uploads()
+    assert (chunks / uid / ".completed.json").exists()
+    assert fs.complete_chunk_upload(uid) == first
+
+    import core.config as config
+    monkeypatch.setattr(config, "CHUNK_UPLOAD_EXPIRY_SECONDS", 0)
+    fs.cleanup_expired_uploads()
+    assert not (chunks / uid).exists()
+
+
 def test_read_limited_stops_streaming_at_limit(monkeypatch):
     from fastapi import HTTPException
 
