@@ -7,8 +7,10 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import re
 import shutil
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -72,6 +74,40 @@ def _validate_filename(name: str) -> str:
     return name
 
 
+def _root() -> Path:
+    """存储根目录的绝对路径（BASE_DIR 默认可能是相对路径 ./data）。"""
+    return BASE_DIR.resolve()
+
+
+def _ensure_target_in_root(target: Path) -> Path:
+    """解析完整目标路径（含最终组件符号链接），确保写入点仍在存储根内。
+
+    _safe_path 只校验了父目录；若目标本身是指向根外的符号链接，
+    open(..., 'wb') 会跟随链接覆盖外部文件 (CWE-59/CWE-22)。
+    """
+    resolved = target.resolve()
+    if not resolved.is_relative_to(_root()):
+        raise ValueError("目标路径不在存储根目录内")
+    return resolved
+
+
+def _reject_chunk_session_write(target: Path) -> None:
+    """禁止通过简单上传改写分块会话目录（.meta.json / chunk_*）。"""
+    if target.is_relative_to(TEMP_CHUNK_DIR.resolve()):
+        raise ValueError("不允许通过简单上传写入分块会话目录")
+
+
+# 按上传会话串行化「分块写入」与「合并完成」，避免重叠请求把半截分块
+# 或混合数据发布成最终文件。
+_SESSION_LOCKS: dict[str, threading.Lock] = {}
+_SESSION_LOCKS_GUARD = threading.Lock()
+
+
+def _session_lock(upload_id: str) -> threading.Lock:
+    with _SESSION_LOCKS_GUARD:
+        return _SESSION_LOCKS.setdefault(upload_id, threading.Lock())
+
+
 def _file_stat(path: Path) -> dict[str, Any]:
     """
     获取文件/目录的元信息
@@ -85,7 +121,8 @@ def _file_stat(path: Path) -> dict[str, Any]:
         # _safe_path 返回的是 resolve() 后的绝对路径，而 BASE_DIR 可能是
         # 相对路径（默认 ./data）；两边必须都 resolve，否则 relative_to 抛 ValueError
         "path": str(path.resolve().relative_to(BASE_DIR.resolve()).as_posix())
-        if path.resolve() != BASE_DIR.resolve() else "/",
+        if path.resolve() != BASE_DIR.resolve()
+        else "/",
         "is_dir": path.is_dir(),
         "size": stat.st_size if path.is_file() else 0,
         "modified": stat.st_mtime,
@@ -424,33 +461,41 @@ def upload_chunk(upload_id: str, chunk_index: int, chunk_data: bytes) -> dict[st
     :return: 上传结果
     """
     import json
+    import uuid
 
-    chunk_dir = _get_chunk_dir(upload_id)
-    meta_path = chunk_dir / ".meta.json"
+    with _session_lock(upload_id):
+        chunk_dir = _get_chunk_dir(upload_id)
+        meta_path = chunk_dir / ".meta.json"
 
-    if not meta_path.exists():
-        raise FileNotFoundError(f"上传会话不存在或已过期: {upload_id}")
+        if not meta_path.exists():
+            raise FileNotFoundError(f"上传会话不存在或已过期: {upload_id}")
 
-    try:
-        with open(meta_path, encoding="utf-8") as f:
-            meta = json.load(f)
-    except (json.JSONDecodeError, ValueError) as e:
-        raise OSError(f"上传会话元数据损坏: {e}") from e
+        try:
+            with open(meta_path, encoding="utf-8") as f:
+                meta = json.load(f)
+        except (json.JSONDecodeError, ValueError) as e:
+            raise OSError(f"上传会话元数据损坏: {e}") from e
 
-    if chunk_index < 0 or chunk_index >= meta["total_chunks"]:
-        raise ValueError(f"分块索引无效: {chunk_index}（有效范围: 0-{meta['total_chunks'] - 1}）")
+        if chunk_index < 0 or chunk_index >= meta["total_chunks"]:
+            raise ValueError(f"分块索引无效: {chunk_index}（有效范围: 0-{meta['total_chunks'] - 1}）")
 
-    # 校验分块大小，防止磁盘耗尽攻击 (CWE-400)
-    if len(chunk_data) > CHUNK_SIZE:
-        raise ValueError(f"分块大小超过限制: {len(chunk_data)} > {CHUNK_SIZE} 字节")
+        # 校验分块大小，防止磁盘耗尽攻击 (CWE-400)
+        if len(chunk_data) > CHUNK_SIZE:
+            raise ValueError(f"分块大小超过限制: {len(chunk_data)} > {CHUNK_SIZE} 字节")
 
-    # 写入分块文件
-    chunk_path = chunk_dir / f"chunk_{chunk_index:06d}"
-    with open(chunk_path, "wb") as f:
-        f.write(chunk_data)
+        # 先写临时文件再原子替换：重试/并发时 chunk_* 要么是旧快照要么是新快照，
+        # 合并过程不会读到写了一半的分块。
+        chunk_path = chunk_dir / f"chunk_{chunk_index:06d}"
+        tmp_path = chunk_dir / f".tmp_{uuid.uuid4().hex}"
+        try:
+            with open(tmp_path, "wb") as f:
+                f.write(chunk_data)
+            os.replace(tmp_path, chunk_path)
+        finally:
+            tmp_path.unlink(missing_ok=True)
 
-    # 统计已上传分块数
-    uploaded_chunks = len(list(chunk_dir.glob("chunk_*")))
+        # 统计已上传分块数
+        uploaded_chunks = len(list(chunk_dir.glob("chunk_*")))
 
     return {
         "upload_id": upload_id,
@@ -466,57 +511,89 @@ def complete_chunk_upload(upload_id: str) -> dict[str, Any]:
     """
     完成分块上传，合并所有分块
 
-    :param upload_id: 上传会话ID
-    :return: 合并后的文件信息
+    同一会话的重试会返回首次成功提交的结果（完成记录），不会报"会话不存在"。
     """
     import json
+    import uuid
 
     chunk_dir = _get_chunk_dir(upload_id)
     meta_path = chunk_dir / ".meta.json"
+    completed_path = chunk_dir / ".completed.json"
 
-    if not meta_path.exists():
-        raise FileNotFoundError(f"上传会话不存在或已过期: {upload_id}")
+    with _session_lock(upload_id):
+        # 首次完成的响应丢失后客户端重试：直接返回已提交的结果
+        if completed_path.exists():
+            try:
+                with open(completed_path, encoding="utf-8") as f:
+                    return json.load(f)["result"]
+            except (OSError, ValueError, KeyError, TypeError) as e:
+                raise OSError(f"上传完成记录损坏: {e}") from e
 
-    try:
-        with open(meta_path, encoding="utf-8") as f:
-            meta = json.load(f)
-    except (json.JSONDecodeError, ValueError) as e:
-        raise OSError(f"上传会话元数据损坏: {e}") from e
+        if not meta_path.exists():
+            raise FileNotFoundError(f"上传会话不存在或已过期: {upload_id}")
 
-    # 构建目标路径
-    parent = _safe_path(meta["file_path"])
-    target_file = parent / meta["file_name"]
+        try:
+            with open(meta_path, encoding="utf-8") as f:
+                meta = json.load(f)
+        except (json.JSONDecodeError, ValueError) as e:
+            raise OSError(f"上传会话元数据损坏: {e}") from e
 
-    # 合并分块
-    chunk_files = sorted(chunk_dir.glob("chunk_*"))
-    if len(chunk_files) != meta["total_chunks"]:
-        raise OSError(f"分块不完整: 已上传 {len(chunk_files)}/{meta['total_chunks']} 块")
+        # 会话元数据可能被简单上传改写：必须重新校验 file_name，
+        # 并确认完整解析后的目标仍位于存储根内（含最终组件符号链接）。
+        file_name = _validate_filename(str(meta["file_name"]))
+        parent = _safe_path(meta["file_path"])
+        target_file = _ensure_target_in_root(parent / file_name)
+        _reject_chunk_session_write(target_file)
 
-    with open(target_file, "wb") as f:
+        # 合并分块：数量相等还不够，索引必须连续，且总字节数必须等于声明大小
+        chunk_files = sorted(chunk_dir.glob("chunk_*"))
+        if len(chunk_files) != meta["total_chunks"]:
+            raise OSError(f"分块不完整: 已上传 {len(chunk_files)}/{meta['total_chunks']} 块")
+        for index, chunk_file in enumerate(chunk_files):
+            if chunk_file.name != f"chunk_{index:06d}":
+                raise OSError(f"分块索引不连续: 期望 chunk_{index:06d}, 实际 {chunk_file.name}")
+        combined_size = sum(cf.stat().st_size for cf in chunk_files)
+        if combined_size != meta["file_size"]:
+            raise OSError(f"分块总大小不符: 实际 {combined_size}, 声明 {meta['file_size']}")
+
+        # 先合并到目标目录下的临时文件，验证后再原子替换；
+        # 中途崩溃或写失败都不会留下半截目标，也不会破坏已有文件。
+        tmp_file = parent / f".upload_tmp_{uuid.uuid4().hex}"
+        try:
+            with open(tmp_file, "wb") as f:
+                for chunk_file in chunk_files:
+                    with open(chunk_file, "rb") as cf:
+                        # 分块读取写入，避免大分块内存占用
+                        while True:
+                            data = cf.read(CHUNK_SIZE)
+                            if not data:
+                                break
+                            f.write(data)
+            if tmp_file.stat().st_size != meta["file_size"]:
+                raise OSError("合并结果大小与声明不符")
+
+            actual_hash = None
+            if meta.get("file_hash"):
+                actual_hash = _compute_file_md5(tmp_file)
+                if actual_hash != meta["file_hash"]:
+                    raise ValueError(f"文件校验失败: 期望MD5={meta['file_hash']}, 实际MD5={actual_hash}")
+            os.replace(tmp_file, target_file)
+        finally:
+            tmp_file.unlink(missing_ok=True)
+
+        result = {"file": _file_stat(target_file)}
+        if meta.get("file_hash"):
+            result["hash_match"] = True
+            result["actual_hash"] = actual_hash
+
+        # 保留完成记录供重试返回；清理分块与元数据，释放空间。
+        with open(completed_path, "w", encoding="utf-8") as f:
+            json.dump({"upload_id": upload_id, "result": result}, f, ensure_ascii=False, indent=2)
+        meta_path.unlink(missing_ok=True)
         for chunk_file in chunk_files:
-            with open(chunk_file, "rb") as cf:
-                # 分块读取写入，避免大分块内存占用
-                while True:
-                    data = cf.read(CHUNK_SIZE)
-                    if not data:
-                        break
-                    f.write(data)
+            chunk_file.unlink(missing_ok=True)
 
-    # 验证MD5
-    result = {"file": _file_stat(target_file)}
-    if meta.get("file_hash"):
-        actual_hash = _compute_file_md5(target_file)
-        result["hash_match"] = actual_hash == meta["file_hash"]
-        result["actual_hash"] = actual_hash
-        if not result["hash_match"]:
-            # MD5不匹配，删除文件并报错
-            target_file.unlink()
-            raise ValueError(f"文件校验失败: 期望MD5={meta['file_hash']}, 实际MD5={actual_hash}")
-
-    # 清理临时分块目录
-    shutil.rmtree(chunk_dir, ignore_errors=True)
-
-    return result
+        return result
 
 
 def cancel_chunk_upload(upload_id: str) -> dict[str, Any]:
@@ -658,7 +735,9 @@ def simple_upload(dir_path: str, file_name: str, content: bytes, overwrite: bool
     if not parent.is_dir():
         raise NotADirectoryError(f"不是目录: {dir_path}")
 
-    target = parent / file_name
+    # 完整解析后再打开：目标本身若是指向根外的符号链接，不能跟随写入
+    target = _ensure_target_in_root(parent / file_name)
+    _reject_chunk_session_write(target)
     if target.exists() and not overwrite:
         raise FileExistsError(f"文件已存在: {file_name}")
 

@@ -8,7 +8,7 @@ from typing import Annotated
 from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 from pydantic import BaseModel, Field
 
-from core.config import CHUNK_SIZE
+from core.config import CHUNK_SIZE, MAX_UPLOAD_SIZE
 from core.filesystem import (
     cancel_chunk_upload,
     complete_chunk_upload,
@@ -18,10 +18,27 @@ from core.filesystem import (
     upload_chunk,
 )
 
-# 最大上传文件大小 (500MB)
-MAX_UPLOAD_SIZE = 500 * 1024 * 1024
-
 router = APIRouter(prefix="/api/upload", tags=["文件上传"])
+
+# 流式读取块大小：边读边校验限额，避免一次性把超大 body 缓冲进内存
+_READ_CHUNK = 1024 * 1024
+
+
+async def _read_limited(file: UploadFile) -> bytes:
+    """流式读取上传内容，超过配置上限立即中止，不缓冲无界数据。"""
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        # 最多再读「剩余额度 + 1」字节：一旦超限立即判定，不缓冲超限块
+        next_size = _READ_CHUNK if MAX_UPLOAD_SIZE is None else min(_READ_CHUNK, MAX_UPLOAD_SIZE - total + 1)
+        piece = await file.read(next_size)
+        if not piece:
+            break
+        total += len(piece)
+        if MAX_UPLOAD_SIZE is not None and total > MAX_UPLOAD_SIZE:
+            raise HTTPException(status_code=413, detail=f"文件大小超过限制 ({MAX_UPLOAD_SIZE} 字节)")
+        chunks.append(piece)
+    return b"".join(chunks)
 
 
 # =====================================================================
@@ -65,12 +82,13 @@ async def api_simple_upload(
     简单文件上传（适合小文件，单次请求完成）
     """
     try:
-        # 校验文件大小
-        content = await file.read()
-        if len(content) > MAX_UPLOAD_SIZE:
-            raise HTTPException(status_code=413, detail=f"文件大小超过限制 ({MAX_UPLOAD_SIZE // (1024 * 1024)}MB)")
+        # 边读边校验文件大小，超限立即返回 413，不把整个请求体缓冲进内存
+        content = await _read_limited(file)
         info = simple_upload(path, file.filename or "unnamed", content, overwrite)
         return {"success": True, "data": info}
+    except HTTPException:
+        # 上面主动抛出的 413 不能被兜底分支转成 500
+        raise
     except FileExistsError as e:
         raise HTTPException(status_code=409, detail="文件冲突，请检查后重试") from e
     except FileNotFoundError as e:
