@@ -36,6 +36,38 @@ def _get_download_headers(file_path: Path, file_name: str) -> dict:
     }
 
 
+def _parse_range(range_header: str, file_size: int) -> tuple[int, int]:
+    """解析单段 Range: bytes=start-end，返回 (start, end)。
+
+    遵循 RFC 7233：last-byte-pos 超出文件末尾时截断到 file_size-1，
+    bytes=-N 表示文件末尾 N 字节（suffix range）。
+    """
+    if not range_header.lower().startswith("bytes="):
+        raise ValueError("不支持的 Range 单位")
+    spec = range_header[6:].strip()
+    if "," in spec or spec.count("-") != 1:
+        raise ValueError("Range 格式无效或暂不支持多段范围")
+    first, last = spec.split("-")
+    if first == "":
+        # suffix range: bytes=-N
+        if not last.isdigit() or int(last) <= 0:
+            raise ValueError("Range 后缀长度无效")
+        start = max(0, file_size - int(last))
+        if start >= file_size:
+            raise ValueError("请求范围无效")
+        return start, file_size - 1
+    if not first.isdigit() or (last and not last.isdigit()):
+        raise ValueError("Range 起止位置无效")
+    start = int(first)
+    end = int(last) if last else file_size - 1
+    if start >= file_size:
+        raise ValueError("请求范围无效")
+    end = min(end, file_size - 1)  # 超出文件末尾按 RFC 截断，而不是判 416
+    if end < start:
+        raise ValueError("请求范围无效")
+    return start, end
+
+
 @router.get("/file")
 async def api_download_file(
     path: str = Query(..., description="文件相对路径"),
@@ -58,13 +90,10 @@ async def api_download_file(
         # 处理 Range 请求
         range_header = request.headers.get("range") if request else None
         if range_header:
-            # 解析 Range: bytes=start-end
-            range_spec = range_header.replace("bytes=", "")
-            parts = range_spec.split("-")
-            start = int(parts[0]) if parts[0] else 0
-            end = int(parts[1]) if parts[1] else file_size - 1
-
-            if start < 0 or end < 0 or start >= file_size or end >= file_size or start > end:
+            # 解析 Range: bytes=start-end（含后缀范围与末尾截断）
+            try:
+                start, end = _parse_range(range_header, file_size)
+            except ValueError:
                 raise HTTPException(
                     status_code=416,
                     detail="请求范围无效",
