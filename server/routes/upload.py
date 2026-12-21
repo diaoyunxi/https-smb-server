@@ -25,18 +25,23 @@ _READ_CHUNK = 1024 * 1024
 
 
 async def _read_limited(file: UploadFile) -> bytes:
-    """流式读取上传内容，超过配置上限立即中止，不缓冲无界数据。"""
+    """流式读取简单上传内容，超过配置上限立即中止，不缓冲无界数据。"""
+    return await _read_limited_with_limit(file, MAX_UPLOAD_SIZE)
+
+
+async def _read_limited_with_limit(file: UploadFile, limit: int | None) -> bytes:
+    """流式读取上传内容，最多缓冲 limit 字节；limit 为 None 表示不限制。"""
     chunks: list[bytes] = []
     total = 0
     while True:
         # 最多再读「剩余额度 + 1」字节：一旦超限立即判定，不缓冲超限块
-        next_size = _READ_CHUNK if MAX_UPLOAD_SIZE is None else min(_READ_CHUNK, MAX_UPLOAD_SIZE - total + 1)
+        next_size = _READ_CHUNK if limit is None else min(_READ_CHUNK, limit - total + 1)
         piece = await file.read(next_size)
         if not piece:
             break
         total += len(piece)
-        if MAX_UPLOAD_SIZE is not None and total > MAX_UPLOAD_SIZE:
-            raise HTTPException(status_code=413, detail=f"文件大小超过限制 ({MAX_UPLOAD_SIZE} 字节)")
+        if limit is not None and total > limit:
+            raise HTTPException(status_code=413, detail=f"文件大小超过限制 ({limit} 字节)")
         chunks.append(piece)
     return b"".join(chunks)
 
@@ -143,9 +148,12 @@ async def api_upload_chunk(
     :param chunk_index: 分块索引（从0开始）
     """
     try:
-        data = await chunk.read()
+        # 与简单上传一致：边读边按分块大小限额，避免超大请求体先被完整缓冲进内存
+        data = await _read_limited_with_limit(chunk, CHUNK_SIZE)
         result = upload_chunk(upload_id, chunk_index, data)
         return {"success": True, "data": result}
+    except HTTPException:
+        raise
     except FileNotFoundError as e:
         raise HTTPException(status_code=404, detail="文件不存在或路径无效") from e
     except ValueError as e:
