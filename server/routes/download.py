@@ -16,6 +16,11 @@ from core.filesystem import _safe_path
 
 router = APIRouter(prefix="/api/download", tags=["文件下载"])
 
+# ZIP 在内存中构建，paths=/ 会把整个存储根目录读进内存 (CWE-400)。
+# 与简单上传的 MAX_UPLOAD_SIZE、搜索的 max_results 一致，打包前先做总量校验。
+MAX_BATCH_ZIP_FILES = 1000
+MAX_BATCH_ZIP_BYTES = 500 * 1024 * 1024
+
 
 def _get_download_headers(file_path: Path, file_name: str) -> dict:
     """
@@ -160,20 +165,37 @@ async def api_download_batch(
                 raise HTTPException(status_code=404, detail=f"文件不存在: {p}")
             files_to_add.append(target)
 
+        # 先把待归档条目收集齐并校验总量，避免 ZIP 写了一半才发现超限；
+        # 目录递归产生的条目同样计入限制。
+        entries: list[tuple[Path, Path]] = []
+        total_bytes = 0
+        for file_path in files_to_add:
+            if file_path.is_file():
+                candidates = [(file_path, Path(file_path.name))]
+            elif file_path.is_dir():
+                candidates = []
+                for root, _dirs, files in os.walk(file_path):
+                    for file in files:
+                        if file.startswith("."):
+                            continue
+                        full_path = Path(root) / file
+                        candidates.append((full_path, full_path.relative_to(file_path.parent)))
+            else:
+                continue
+            for full_path, arc_name in candidates:
+                entries.append((full_path, arc_name))
+                total_bytes += full_path.stat().st_size
+                if len(entries) > MAX_BATCH_ZIP_FILES or total_bytes > MAX_BATCH_ZIP_BYTES:
+                    raise HTTPException(
+                        status_code=413,
+                        detail="批量下载内容过大，请缩小选择范围或分批下载",
+                    )
+
         # 在内存中创建 ZIP
         zip_buffer = io.BytesIO()
         with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED) as zf:
-            for file_path in files_to_add:
-                if file_path.is_file():
-                    zf.write(file_path, file_path.name)
-                elif file_path.is_dir():
-                    for root, _dirs, files in os.walk(file_path):
-                        for file in files:
-                            if file.startswith("."):
-                                continue
-                            full_path = Path(root) / file
-                            arc_name = full_path.relative_to(file_path.parent)
-                            zf.write(full_path, arc_name)
+            for full_path, arc_name in entries:
+                zf.write(full_path, arc_name)
 
         zip_buffer.seek(0)
         import time
