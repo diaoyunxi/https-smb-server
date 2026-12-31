@@ -10,9 +10,10 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from fastapi import HTTPException  # noqa: E402
+
 import core.filesystem as fs  # noqa: E402
 import server.routes.download as download  # noqa: E402
-from fastapi import HTTPException  # noqa: E402
 
 
 @pytest.fixture
